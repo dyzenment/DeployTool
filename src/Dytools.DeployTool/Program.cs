@@ -663,10 +663,16 @@ internal class Program
               --srv "S2|web*"      Which servers[] entries receive it. Required.
               --wait <seconds>     Delay before their agents apply it. Default 0.
               --hold               Copy only: leave it in staging until released.
+              --compress           Zip each project, copy one file, let the agent unzip it.
+                                   Much faster over a slow link or for many small files.
+              --run-id <id>        Name the run (default yyyyMMdd-HHmmss-manual).
               --config <path>      Default deploy-config.json.
             dytools-deploy release [runId] [--srv "S2"] [--wait <seconds>] [--discard]
                                    No runId: list held runs. Otherwise move it into incoming
                                    (or delete it with --discard).
+            dytools-deploy release --run <held run folder> [--wait <seconds>] [--discard]
+                                   On the server itself: no config or share needed. The
+                                   release.cmd / release.sh in a held run's folder calls this.
 
           Diagnostics
             dytools-deploy hostname [--config <path>]     Which servers[] entry is this box?

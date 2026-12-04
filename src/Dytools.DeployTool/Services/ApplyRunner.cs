@@ -141,6 +141,25 @@ public static class ApplyRunner
             CommitSha  = manifest.CommitSha
         };
 
+        // `ship --compress` sends each artifact folder as one zip; expand before anything reads it.
+        try
+        {
+            ArtifactZip.ExpandAll(runFolder, manifest.Steps);
+        }
+        catch (InvalidDataException ex)
+        {
+            // A corrupt zip stays corrupt: record it rather than retry it every minute.
+            Console.WriteLine($"  ✗ {runName}: compressed artifact is damaged - {ex.Message}");
+            WriteRejection(runFolder, runName, $"Could not expand compressed artifacts: {ex.Message}");
+            return Outcome.Failed;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Likely passing (a file in use, a full disk being cleared): the next poll tries again.
+            Console.WriteLine($"  ✗ {runName}: could not expand compressed artifacts, will retry - {ex.Message}");
+            return Outcome.Failed;
+        }
+
         // A peer whose every step was Global scope gets an empty manifest. Nothing to do is a
         // success - but it still needs its marker, or it stays pending forever.
         if (manifest.Steps.Count == 0)

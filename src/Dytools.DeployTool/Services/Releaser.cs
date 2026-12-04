@@ -25,6 +25,10 @@ public static class Releaser
         var discard    = parsed.GetOptionalBool("discard") ?? false;
         var wait       = Math.Max(0, parsed.GetOptionalInt("wait") ?? 0);
         var srv        = CommitDirectives.FromValues(null, null, null, parsed.GetOptional("srv"));
+        var runFolder  = parsed.GetOptional("run");
+
+        if (runFolder is not null)
+            return ReleaseHere(runFolder, wait, discard);
 
         if (!File.Exists(configPath))
         {
@@ -108,6 +112,62 @@ public static class Releaser
     }
 
     /// <summary>
+    /// `release --run <folder>`: on the server itself, release or discard one held run by its
+    /// folder. Needs no config and no share - incoming is the staging folder's sibling. This is
+    /// what the release.cmd in a held run's folder calls.
+    /// </summary>
+    public static int ReleaseHere(string runFolder, int wait, bool discard)
+    {
+        var heldRun = Path.TrimEndingDirectorySeparator(Path.GetFullPath(runFolder));
+        var staging = Path.GetDirectoryName(heldRun);
+        var root    = staging is null ? null : Path.GetDirectoryName(staging);
+        var runId   = Path.GetFileName(heldRun);
+
+        Console.WriteLine();
+        if (staging is null || root is null ||
+            !Path.GetFileName(staging).Equals(AgentLayout.StagingFolderName, StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine($"  ✗ {heldRun} is not in a deploy staging folder.");
+            return 1;
+        }
+
+        if (!File.Exists(Path.Combine(heldRun, DeployManifest.FileName)))
+        {
+            Console.WriteLine($"  ✗ {heldRun} holds no {DeployManifest.FileName} - not a held run.");
+            return 1;
+        }
+
+        try
+        {
+            if (discard)
+            {
+                Directory.Delete(heldRun, recursive: true);
+                Console.WriteLine($"  ✓ Discarded {runId}.");
+                return 0;
+            }
+
+            var incoming = Path.Combine(root, AgentLayout.IncomingFolderName);
+            if (!Directory.Exists(incoming))
+            {
+                Console.WriteLine($"  ✗ {incoming} does not exist - is the agent installed under {root}?");
+                return 1;
+            }
+
+            var run = Release(heldRun, incoming, DateTimeOffset.UtcNow.AddSeconds(wait));
+            Console.WriteLine(wait > 0
+                ? $"  ✓ Released {runId} to {run} - the agent applies it in {wait / 60.0:0.#} min."
+                : $"  ✓ Released {runId} to {run} - the agent applies it at its next poll.");
+            return 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DeployException)
+        {
+            Console.WriteLine($"  ✗ {ex.Message}");
+            Console.WriteLine("    If a window or prompt is open inside the run's folder, close it or cd out, and retry.");
+            return 1;
+        }
+    }
+
+    /// <summary>
     /// Re-stamps the held manifest's notBeforeUtc and moves the run into incoming. Returns the
     /// run folder's new path. Public for tests: the share here is just a folder.
     /// </summary>
@@ -134,6 +194,10 @@ public static class Releaser
             Steps        = manifest.Steps
         };
         File.WriteAllText(manifestPath, JsonSerializer.Serialize(released, JsonOptions.Write));
+
+        // Only meaningful while held; a released run is just a run.
+        File.Delete(Path.Combine(heldRun, Propagator.ReleaseCmd));
+        File.Delete(Path.Combine(heldRun, Propagator.ReleaseSh));
 
         // The same atomic handoff an unheld delivery makes.
         Directory.Move(heldRun, run);

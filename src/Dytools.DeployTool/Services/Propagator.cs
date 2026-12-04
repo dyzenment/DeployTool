@@ -39,6 +39,12 @@ public static class Propagator
     /// <summary>The same launcher for a Unix peer. Both are always written - see ShipTool.</summary>
     public const string LauncherSh = "apply.sh";
 
+    /// <summary>Written into a held run's folder: releases it from the server itself.</summary>
+    public const string ReleaseCmd = "release.cmd";
+
+    /// <summary>The same for a Unix server.</summary>
+    public const string ReleaseSh = "release.sh";
+
     /// <summary>
     /// Sibling of the peer's incoming folder. Must share its volume for the atomic move, which
     /// is exactly the layout `install-agent` creates - hence the shared constant.
@@ -54,7 +60,8 @@ public static class Propagator
         string stagingRoot,
         int keepRuns,
         DateTimeOffset primarySucceededAt,
-        bool hold = false)
+        bool hold = false,
+        bool compress = false)
     {
         var results      = new List<PropagationResult>();
         var notBeforeUtc = primarySucceededAt.ToUniversalTime().AddSeconds(plan.WaitSeconds);
@@ -90,7 +97,7 @@ public static class Propagator
 
             try
             {
-                Ship(plan, peer, stagingRoot, keepRuns, notBeforeUtc, result, hold);
+                Ship(plan, peer, stagingRoot, keepRuns, notBeforeUtc, result, hold, compress);
                 result.Success = true;
                 Console.WriteLine(hold
                     ? $"    ✓ Held in {result.RunFolder}"
@@ -124,7 +131,8 @@ public static class Propagator
         int keepRuns,
         DateTimeOffset notBeforeUtc,
         PropagationResult result,
-        bool hold = false)
+        bool hold = false,
+        bool compress = false)
     {
         using var folders = OpenDeployFolders(
             peer.ServerName, peer.Hostname, peer.IncomingShares, peer.ShareUsername, peer.SharePassword);
@@ -153,7 +161,7 @@ public static class Propagator
 
         try
         {
-            CopyArtifacts(peer, stagingRoot, peerStaging);
+            CopyArtifacts(peer, stagingRoot, peerStaging, compress);
             result.ToolShipped = ShipTool(peerStaging);
             WriteManifest(plan, peer, peerStaging, notBeforeUtc);
 
@@ -161,6 +169,7 @@ public static class Propagator
             // `release`, which re-stamps notBeforeUtc and makes this same move.
             if (hold)
             {
+                WriteReleaseScripts(peerStaging);
                 result.RunFolder = peerStaging;
                 return;
             }
@@ -281,7 +290,7 @@ public static class Propagator
     /// Copies only the artifacts this peer's steps actually reference. A peer never receives
     /// Global-scope output (a Velopack upload), so its folder holds only what it will apply.
     /// </summary>
-    private static void CopyArtifacts(ServerPlan peer, string stagingRoot, string peerStaging)
+    private static void CopyArtifacts(ServerPlan peer, string stagingRoot, string peerStaging, bool compress)
     {
         var artifacts = peer.Steps
             .Select(s => s.Artifact)
@@ -298,7 +307,17 @@ public static class Propagator
                     $"Artifact '{relative}' is missing from the run's staging folder ({source}). " +
                     "Propagation must run before the artifacts are cleaned up.");
 
-            FileHelper.CopyDirectory(source, Path.Combine(peerStaging, normalized));
+            if (!compress)
+            {
+                CopyProgress.Copy(CopyProgress.Pairs(source, Path.Combine(peerStaging, normalized)), relative);
+                continue;
+            }
+
+            // One file instead of thousands: over SMB the per-file round trips, not the bytes,
+            // are what make a publish folder slow to copy. The agent expands it before applying.
+            var zip = source + ArtifactZip.Extension;
+            if (!File.Exists(zip)) ArtifactZip.Create(source, zip);
+            CopyProgress.Copy([(zip, Path.Combine(peerStaging, normalized) + ArtifactZip.Extension)], relative + ArtifactZip.Extension);
         }
     }
 
@@ -342,15 +361,14 @@ public static class Propagator
 
         Directory.CreateDirectory(toolDir);
 
-        foreach (var file in Directory.GetFiles(payloadDir))
-        {
-            // The XML doc file is the single largest thing in the payload and means nothing on
-            // a peer. Everything else travels, pdbs included - a stack trace from a failed
-            // apply is worth more than the bytes.
-            if (Path.GetExtension(file).Equals(".xml", StringComparison.OrdinalIgnoreCase)) continue;
-
-            File.Copy(file, Path.Combine(toolDir, Path.GetFileName(file)), overwrite: true);
-        }
+        // The XML doc file is the single largest thing in the payload and means nothing on
+        // a peer. Everything else travels, pdbs included - a stack trace from a failed
+        // apply is worth more than the bytes.
+        var payload = Directory.GetFiles(payloadDir)
+            .Where(file => !Path.GetExtension(file).Equals(".xml", StringComparison.OrdinalIgnoreCase))
+            .Select(file => (file, Path.Combine(toolDir, Path.GetFileName(file))))
+            .ToList();
+        CopyProgress.Copy(payload, ToolFolderName);
 
         WriteLaunchers(toolDir, Path.GetFileName(managedPath), selfContained: false);
         return true;
@@ -372,7 +390,7 @@ public static class Propagator
 
         Directory.CreateDirectory(toolDir);
         var name = Path.GetFileName(processPath);
-        File.Copy(processPath, Path.Combine(toolDir, name), overwrite: true);
+        CopyProgress.Copy([(processPath, Path.Combine(toolDir, name))], ToolFolderName);
 
         WriteLaunchers(toolDir, name, selfContained: true);
         return true;
@@ -440,6 +458,74 @@ public static class Propagator
             }
             catch { /* mode bits are a convenience here, not the contract */ }
         }
+    }
+
+    /// <summary>
+    /// Lets someone on the server release a held run without a config or a share: run
+    /// release.cmd in the run's folder. The scripts copy the run's own tool out first and run it
+    /// from there, because the release moves this very folder and Windows will not move a folder
+    /// holding a running program. They are removed again by the release itself.
+    /// </summary>
+    internal static void WriteReleaseScripts(string runFolder)
+    {
+        // One parenthesised block from the copy on: cmd reads a batch file line by line, and
+        // after the move this file is gone - a block is read whole before it runs.
+        var cmd = $$"""
+            @echo off
+            REM Releases this held run on this server. Generated by `dytools-deploy ship --hold`.
+            REM   {{ReleaseCmd}}            apply it at the agent's next poll
+            REM   {{ReleaseCmd}} 10         apply it in 10 minutes
+            REM   {{ReleaseCmd}} discard    delete it without applying
+            setlocal EnableDelayedExpansion
+            set "ARGS="
+            set "SECS="
+            if /i "%~1"=="discard" set "ARGS=--discard"
+            if not defined ARGS if not "%~1"=="" set /a SECS=%~1*60
+            if defined SECS set "ARGS=--wait !SECS!"
+            set "PAUSE="
+            echo %cmdcmdline% | find /i "%~nx0" >nul && set "PAUSE=1"
+            set "RUN=%~dp0"
+            set "RUN=!RUN:~0,-1!"
+            set "TOOLCOPY=%TEMP%\dytools-release-%RANDOM%%RANDOM%"
+            (
+              xcopy "!RUN!\{{ToolFolderName}}" "!TOOLCOPY!" /e /i /q /y >nul
+              cd /d "!TOOLCOPY!"
+              call "!TOOLCOPY!\{{LauncherCmd}}" release --run "!RUN!" !ARGS!
+              set "CODE=!errorlevel!"
+              cd /d "%TEMP%"
+              rd /s /q "!TOOLCOPY!" >nul 2>&1
+              if defined PAUSE pause
+              exit /b !CODE!
+            )
+
+            """;
+
+        var sh = $$"""
+            #!/bin/sh
+            # Releases this held run on this server. Generated by `dytools-deploy ship --hold`.
+            #   sh {{ReleaseSh}}            apply it at the agent's next poll
+            #   sh {{ReleaseSh}} 10         apply it in 10 minutes
+            #   sh {{ReleaseSh}} discard    delete it without applying
+            set -eu
+            RUN=$(cd "$(dirname "$0")" && pwd)
+            case "${1:-}" in
+              "")      ARGS="" ;;
+              discard) ARGS="--discard" ;;
+              *)       ARGS="--wait $(( $1 * 60 ))" ;;
+            esac
+            TOOLCOPY=$(mktemp -d)
+            cp -R "$RUN/{{ToolFolderName}}/." "$TOOLCOPY/"
+            cd "$TOOLCOPY"
+            code=0
+            sh "$TOOLCOPY/{{LauncherSh}}" release --run "$RUN" $ARGS || code=$?
+            cd /
+            rm -rf "$TOOLCOPY"
+            exit $code
+
+            """;
+
+        File.WriteAllText(Path.Combine(runFolder, ReleaseCmd), cmd.Replace("\n", "\r\n").Replace("\r\r\n", "\r\n"));
+        File.WriteAllText(Path.Combine(runFolder, ReleaseSh), sh);
     }
 
     private static void WriteManifest(

@@ -139,6 +139,30 @@ dytools-deploy release 20261204-101500-manual --discard # or drop it
 A held run sits complete in the server's `staging` folder, which the agent never reads. `release`
 re-stamps its `notBeforeUtc` and makes the same atomic move into `incoming` a normal delivery makes.
 
+To release from the server itself, run the script in the held run's folder. It needs no config or
+share access:
+
+```bat
+REM apply at the agent's next poll
+C:\deploy\staging\20261204-101500-manual\release.cmd
+REM apply in 10 minutes
+C:\deploy\staging\20261204-101500-manual\release.cmd 10
+REM delete it without applying
+C:\deploy\staging\20261204-101500-manual\release.cmd discard
+```
+
+(`sh release.sh` on a Unix server.) The script copies the run's own tool to a temp folder and runs
+`dytools-deploy release --run <folder>` from there, since the release moves the folder it lives in.
+
+Add `--compress` when the copy is slow (a VPN, or a publish folder of thousands of small files).
+Each project's folder is zipped locally, one `.zip` is copied, and the server's agent unzips it just
+before applying. The tool folder is never zipped. The agent that applies the run must be this
+version or newer, which the run's own tool always is.
+
+While a run is copied to a server, the line under it shows the file being copied, files and bytes
+done of the total, the rate and the time left. When output goes to a log instead of a console, a
+line is written at each quarter. Compressing and unzipping show the same line.
+
 `ship` runs from Windows or macOS. On macOS it mounts the share with `mount_smbfs` (or reuses a
 mount Finder already has open). The password comes from your login Keychain: connect once in
 Finder (**Go → Connect to Server**, `smb://<host>/deploy`, tick **Remember this password in my
@@ -201,7 +225,7 @@ automatically), and any extra `dependentProjects` triggers. Directives `pub:<pat
 | `dytools-deploy edit <path>` | Edit an existing one. |
 | `dytools-deploy hostname [--config <path>]` | Print every name this box is known by, and which `servers[]` entry it matches. |
 | `dytools-deploy test-peers [--config <path>]` | Check every peer is reachable and writable - resolve, tcp/445, authenticate, write, and that the box is the one configured. Every address of a server is checked; it passes when one works. Exits 1 if any server has none. |
-| `dytools-deploy ship <project> --from <folder> --srv <servers> [--wait <s> \| --hold]` | Deliver a project you already built to chosen servers. No git, build or tests. See [Shipping a build you already made](#shipping-a-build-you-already-made). |
+| `dytools-deploy ship <project> --from <folder> --srv <servers> [--wait <s> \| --hold] [--compress] [--run-id <id>]` | Deliver a project you already built to chosen servers. No git, build or tests. See [Shipping a build you already made](#shipping-a-build-you-already-made). |
 | `dytools-deploy release [runId] [--srv <servers>] [--wait <s>] [--discard]` | List held runs, or move one into `incoming` (or delete it). |
 | `dytools-deploy install-agent` | Stand this box up as a peer: folder layout, poll script, scheduled task. |
 | `dytools-deploy uninstall-agent` | Remove the schedule. Folders and deploy history are left alone. |

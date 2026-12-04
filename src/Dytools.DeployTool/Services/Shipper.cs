@@ -28,11 +28,13 @@ public static class Shipper
         var configPath = parsed.GetOptional("config") ?? "deploy-config.json";
         var hold       = parsed.GetOptionalBool("hold") ?? false;
         var wait       = parsed.GetOptionalInt("wait");
+        var runIdArg   = parsed.GetOptional("run-id");
+        var compress   = parsed.GetOptionalBool("compress") ?? false;
 
         if (project is null || string.IsNullOrWhiteSpace(from) || string.IsNullOrWhiteSpace(srv))
         {
             Console.WriteLine("\n  Usage: dytools-deploy ship <project> --from <published folder> --srv <servers> " +
-                "[--config <path>] [--wait <seconds> | --hold]");
+                "[--config <path>] [--wait <seconds> | --hold] [--compress] [--run-id <id>]");
             return 1;
         }
 
@@ -59,7 +61,14 @@ public static class Shipper
         var config = JsonSerializer.Deserialize<DeployConfig>(await File.ReadAllTextAsync(configPath), JsonOptions.Default)
             ?? throw new DeployException($"Could not parse {configPath}.");
 
-        var runId = $"{DateTimeOffset.Now:yyyyMMdd-HHmmss}-manual";
+        // A caller that wants to refer to the run afterwards (to release a held one) may name it.
+        if (runIdArg is not null && (runIdArg.Length == 0 || !runIdArg.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_')))
+        {
+            Console.WriteLine($"\n  ✗ --run-id may only hold letters, digits, '-' and '_': {runIdArg}");
+            return 1;
+        }
+
+        var runId = runIdArg ?? $"{DateTimeOffset.Now:yyyyMMdd-HHmmss}-manual";
 
         RolloutPlan plan;
         try
@@ -82,6 +91,7 @@ public static class Shipper
         Console.WriteLine($"  Run ID:   {runId}");
         Console.WriteLine($"  Project:  {name}  from {from}");
         Console.WriteLine($"  Servers:  {string.Join(", ", plan.SelectedPeers.Select(p => p.ServerName))}");
+        Console.WriteLine($"  Copy:     {(compress ? "compressed (one zip per project, expanded by the agent)" : "file by file")}");
         Console.WriteLine($"  When:     {(hold ? "held until released" : plan.WaitSeconds == 0 ? "as soon as the agent polls" : $"in {plan.WaitSeconds}s")}");
         foreach (var step in steps)
             Console.WriteLine($"            {step.Label}");
@@ -97,13 +107,15 @@ public static class Shipper
         {
             FileHelper.CopyDirectory(from, Path.Combine(stagingRoot, ArtifactPath(name).Replace('/', Path.DirectorySeparatorChar)));
 
-            var results = Propagator.Propagate(plan, stagingRoot, config.Rollout?.KeepRuns ?? 5, DateTimeOffset.Now, hold);
+            var results = Propagator.Propagate(plan, stagingRoot, config.Rollout?.KeepRuns ?? 5, DateTimeOffset.Now, hold, compress);
             var ok      = results.All(r => r.Success);
 
             if (ok && hold)
                 Console.WriteLine(
                     $"\n  Held. Release it with:  dytools-deploy release {runId} --config {configPath} [--wait <seconds>]" +
-                    $"\n  Or drop it with:        dytools-deploy release {runId} --config {configPath} --discard");
+                    $"\n  Or drop it with:        dytools-deploy release {runId} --config {configPath} --discard" +
+                    $"\n  Or on the server itself, in deploy\\staging\\{runId}:" +
+                    $"\n                          release.cmd   (or: release.cmd 10  to apply in 10 min,  release.cmd discard)");
 
             Console.WriteLine(ok ? "\n  ✓ Shipped.\n" : "\n  ✗ Not every server received the run - see above.\n");
             return ok ? 0 : 1;

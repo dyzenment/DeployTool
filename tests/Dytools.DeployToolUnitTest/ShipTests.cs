@@ -259,4 +259,117 @@ public sealed class ShipTests
 
         Assert.AreEqual(0, Releaser.HeldRuns(_staging).Count, "a half-copied staging folder is not a held run");
     }
+
+    // -- Compress --------------------------------------------------------------
+
+    [TestMethod]
+    public void Compress_SendsOneZipPerArtifactInsteadOfTheFolder()
+    {
+        PublishLocally();
+        File.WriteAllText(Path.Combine(_stagingRoot, "artifacts", "Web", "appsettings.json"), "{}");
+        var plan = Shipper.Plan(RunId, "Web", Srv("S2"), Config(), "/repo", 0);
+
+        var result = Propagator.Propagate(plan, _stagingRoot, keepRuns: 5, DateTimeOffset.UtcNow, compress: true).Single();
+
+        Assert.IsTrue(result.Success, result.ErrorMessage);
+        var run = Path.Combine(_incoming, RunId);
+        Assert.IsTrue(File.Exists(Path.Combine(run, "artifacts", "Web.zip")));
+        Assert.IsFalse(Directory.Exists(Path.Combine(run, "artifacts", "Web")), "the folder is what the zip replaces");
+        Assert.IsFalse(File.Exists(Path.Combine(run, Propagator.ToolFolderName + ".zip")),
+            "the tool is never zipped: the agent has to run it");
+    }
+
+    [TestMethod]
+    public void Expand_RestoresTheArtifactFolderAndRemovesTheZip()
+    {
+        PublishLocally();
+        var plan = Shipper.Plan(RunId, "Web", Srv("S2"), Config(), "/repo", 0);
+        Propagator.Propagate(plan, _stagingRoot, keepRuns: 5, DateTimeOffset.UtcNow, compress: true);
+        var run = Path.Combine(_incoming, RunId);
+
+        ArtifactZip.ExpandAll(run, plan.SelectedPeers.Single().Steps);
+
+        Assert.AreEqual("payload", File.ReadAllText(Path.Combine(run, "artifacts", "Web", "Web.dll")));
+        Assert.IsFalse(File.Exists(Path.Combine(run, "artifacts", "Web.zip")));
+
+        ArtifactZip.ExpandAll(run, plan.SelectedPeers.Single().Steps); // already expanded: a no-op
+        Assert.IsTrue(File.Exists(Path.Combine(run, "artifacts", "Web", "Web.dll")));
+    }
+
+    [TestMethod]
+    public void Expand_LeavesTheZipWhenItIsDamaged()
+    {
+        var run = Path.Combine(_incoming, RunId);
+        Directory.CreateDirectory(Path.Combine(run, "artifacts"));
+        File.WriteAllText(Path.Combine(run, "artifacts", "Web.zip"), "not a zip");
+        var steps = Shipper.Plan(RunId, "Web", Srv("S2"), Config(), "/repo", 0).SelectedPeers.Single().Steps;
+
+        Assert.ThrowsException<InvalidDataException>(() => ArtifactZip.ExpandAll(run, steps));
+        Assert.IsFalse(Directory.Exists(Path.Combine(run, "artifacts", "Web")), "no half-expanded folder");
+    }
+
+    // -- Release on the server itself ------------------------------------------
+
+    private string HoldOne()
+    {
+        PublishLocally();
+        Propagator.Propagate(Shipper.Plan(RunId, "Web", Srv("S2"), Config(), "/repo", 0),
+            _stagingRoot, keepRuns: 5, DateTimeOffset.UtcNow, hold: true);
+        return Path.Combine(_staging, RunId);
+    }
+
+    [TestMethod]
+    public void Hold_WritesReleaseScriptsThatRunTheToolFromACopy()
+    {
+        var held = HoldOne();
+
+        var cmd = File.ReadAllText(Path.Combine(held, Propagator.ReleaseCmd));
+        var sh  = File.ReadAllText(Path.Combine(held, Propagator.ReleaseSh));
+
+        StringAssert.Contains(cmd, "\r\n", "a .cmd needs CRLF");
+        StringAssert.Contains(cmd, "release --run");
+        StringAssert.Contains(sh, "release --run");
+        StringAssert.Contains(sh, "${1:-}", "shell braces survive the C# raw string");
+        Assert.IsFalse(cmd.Contains("\"!RUN!\\tool\\apply.cmd\" release"),
+            "the tool must run from a copy: Windows will not move a folder holding a running program");
+    }
+
+    [TestMethod]
+    public void ReleaseHere_MovesTheRunIntoIncomingAndDropsTheScripts()
+    {
+        var held = HoldOne();
+
+        Assert.AreEqual(0, Releaser.ReleaseHere(held, wait: 600, discard: false));
+
+        var run = Path.Combine(_incoming, RunId);
+        Assert.IsTrue(File.Exists(Path.Combine(run, DeployManifest.FileName)));
+        Assert.IsFalse(File.Exists(Path.Combine(run, Propagator.ReleaseCmd)), "a released run is just a run");
+        Assert.IsFalse(File.Exists(Path.Combine(run, Propagator.ReleaseSh)));
+
+        var manifest = JsonSerializer.Deserialize<DeployManifest>(
+            File.ReadAllText(Path.Combine(run, DeployManifest.FileName)), JsonOptions.Read)!;
+        Assert.IsTrue(manifest.NotBeforeUtc > DateTimeOffset.UtcNow.AddSeconds(500), "--wait counts from the release");
+    }
+
+    [TestMethod]
+    public void ReleaseHere_Discards()
+    {
+        var held = HoldOne();
+
+        Assert.AreEqual(0, Releaser.ReleaseHere(held + Path.DirectorySeparatorChar, wait: 0, discard: true));
+
+        Assert.IsFalse(Directory.Exists(held));
+        Assert.AreEqual(0, Directory.GetDirectories(_incoming).Length);
+    }
+
+    [TestMethod]
+    public void ReleaseHere_RefusesAFolderOutsideStaging()
+    {
+        var elsewhere = Path.Combine(_root, "elsewhere", RunId);
+        Directory.CreateDirectory(elsewhere);
+        File.WriteAllText(Path.Combine(elsewhere, DeployManifest.FileName), "{}");
+
+        Assert.AreEqual(1, Releaser.ReleaseHere(elsewhere, wait: 0, discard: false));
+        Assert.IsTrue(Directory.Exists(elsewhere));
+    }
 }
