@@ -51,8 +51,11 @@ public sealed class PropagationResult
     /// <summary>The peer's servers[] name.</summary>
     public string ServerName { get; init; } = string.Empty;
 
-    /// <summary>Configured incomingShare, as written (before %ENV% expansion).</summary>
-    public string IncomingShare { get; init; } = string.Empty;
+    /// <summary>
+    /// The incomingShare address the run was delivered through, as written (before %ENV% expansion).
+    /// Every configured address, " | "-separated, until one has been chosen.
+    /// </summary>
+    public string IncomingShare { get; set; } = string.Empty;
 
     /// <summary>Final resting path of the run folder on the peer, once the move succeeded.</summary>
     public string? RunFolder { get; set; }

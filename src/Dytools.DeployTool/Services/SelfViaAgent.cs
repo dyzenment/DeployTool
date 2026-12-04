@@ -34,8 +34,9 @@ public static class SelfViaAgent
 
         var handoff = new ServerPlan
         {
-            ServerName    = self.ServerName,
-            IncomingShare = self.IncomingShare,
+            ServerName     = self.ServerName,
+            Hostname       = self.Hostname,
+            IncomingShares = self.IncomingShares,
             ShareUsername = self.ShareUsername,
             SharePassword = self.SharePassword,
             Steps         = steps.ToList()
@@ -44,7 +45,7 @@ public static class SelfViaAgent
         var result = new PropagationResult
         {
             ServerName    = self.ServerName,
-            IncomingShare = self.IncomingShare ?? string.Empty,
+            IncomingShare = string.Join(" | ", self.IncomingShares),
             StepCount     = steps.Count,
             NotBeforeUtc  = DateTimeOffset.UtcNow
         };

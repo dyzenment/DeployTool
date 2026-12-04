@@ -70,6 +70,11 @@ public static class AgentInstaller
             Console.WriteLine($"  {(existed ? "=" : "+")} {dir}");
         }
 
+        // Names this box, so a sender trying several addresses can tell it reached this box and
+        // not some other machine that happens to have the same private address on its network.
+        HostMarker.Write(layout.Root);
+        Console.WriteLine($"  + {Path.Combine(layout.Root, HostMarker.FileName)}  (names this box for senders)");
+
         // -- Poll script -------------------------------------------------------
 
         Console.WriteLine("\n-- Poll script -------------------------------------------------");
@@ -591,6 +596,8 @@ public static class AgentInstaller
             """);
 
         Console.WriteLine("       }");
+        Console.WriteLine("     incomingShare can also be an array - e.g. this private address, then the box's");
+        Console.WriteLine("     Tailscale or VPN address for shipping from a workstation. They are tried in order.");
 
         if (OperatingSystem.IsWindows())
         {

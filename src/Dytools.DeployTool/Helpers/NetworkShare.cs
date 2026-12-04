@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
@@ -55,14 +56,53 @@ public sealed class NetworkShare : IDisposable
     [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
     private static extern int WNetCancelConnection2(string name, int flags, bool force);
 
-    private NetworkShare(string root, string username)
+    private NetworkShare(string root, string username, string? mountPoint = null, bool ownsMount = false)
     {
-        Root     = root;
-        Username = username;
+        Root        = root;
+        Username    = username;
+        _mountPoint = mountPoint;
+        _ownsMount  = ownsMount;
     }
+
+    /// <summary>macOS only: where the share is mounted. Null on Windows, where UNC paths work as they are.</summary>
+    private readonly string? _mountPoint;
+
+    /// <summary>macOS only: whether this instance mounted the share (and so unmounts it), or reused a mount.</summary>
+    private readonly bool _ownsMount;
 
     /// <summary>The share the session was opened against, e.g. <c>\\WEB02\deploy</c>.</summary>
     public string Root { get; }
+
+    /// <summary>
+    /// A path inside this share, as this process must open it: unchanged on Windows, rewritten
+    /// into the mount point on macOS (<c>\\WEB02\deploy\incoming</c> → <c>/tmp/…/incoming</c>).
+    /// </summary>
+    public string LocalPath(string uncPath)
+        => _mountPoint is null ? uncPath : MapIntoMount(Root, _mountPoint, uncPath);
+
+    /// <summary>The mount-point form of a UNC path inside the share rooted at <paramref name="root"/>.</summary>
+    public static string MapIntoMount(string root, string mountPoint, string uncPath)
+    {
+        var normalized = uncPath.Replace('/', '\\').TrimEnd('\\');
+
+        // Whole segments only: \\WEB02\deploy must not claim \\WEB02\deploy2.
+        if (!normalized.Equals(root, StringComparison.OrdinalIgnoreCase) &&
+            !normalized.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException($"'{uncPath}' is not inside {root}.", nameof(uncPath));
+
+        var rest = normalized[root.Length..].Trim('\\');
+        return rest.Length == 0
+            ? mountPoint
+            : Path.Combine(mountPoint, rest.Replace('\\', Path.DirectorySeparatorChar));
+    }
+
+    /// <summary>Whether a path returned by <see cref="LocalPath"/> (or a parent of one) is still inside the share.</summary>
+    public bool Contains(string localPath)
+    {
+        var root = _mountPoint ?? Root;
+        var path = localPath.TrimEnd('\\', '/');
+        return path.StartsWith(root, StringComparison.OrdinalIgnoreCase) && path.Length >= root.TrimEnd('\\', '/').Length;
+    }
 
     /// <summary>Who we authenticated as. Safe to log - this is the username, never the password.</summary>
     public string Username { get; }
@@ -78,17 +118,23 @@ public sealed class NetworkShare : IDisposable
     /// </summary>
     public static NetworkShare? Connect(string uncPath, string? rawUsername, string? rawPassword)
     {
-        if (string.IsNullOrWhiteSpace(rawUsername)) return null;
-
         var root = ShareRootOf(uncPath);
 
         if (root is null)
         {
-            Console.WriteLine(
-                $"    ! '{uncPath}' is not a UNC share path, so the configured username is " +
-                "ignored. Credentials only apply to \\\\server\\share paths.");
+            if (!string.IsNullOrWhiteSpace(rawUsername))
+                Console.WriteLine(
+                    $"    ! '{uncPath}' is not a UNC share path, so the configured username is " +
+                    "ignored. Credentials only apply to \\\\server\\share paths.");
             return null;
         }
+
+        // macOS cannot open a UNC path at all, so a share is always mounted - with or without
+        // a configured account.
+        if (OperatingSystem.IsMacOS())
+            return MountOnMac(root, rawUsername, rawPassword);
+
+        if (string.IsNullOrWhiteSpace(rawUsername)) return null;
 
         if (!OperatingSystem.IsWindows())
         {
@@ -123,10 +169,149 @@ public sealed class NetworkShare : IDisposable
 
     public void Dispose()
     {
+        if (_mountPoint is not null)
+        {
+            if (!_ownsMount) return;
+
+            // Best effort: a share left mounted under the temp folder is untidy, not harmful.
+            try
+            {
+                RunAttached("umount", $"\"{_mountPoint}\"");
+                Directory.Delete(_mountPoint);
+            }
+            catch { /* nothing left to do about it */ }
+            return;
+        }
+
         // Best effort, and not forced: an open handle here means something is still reading the
         // share, and tearing that out would be worse than leaving a session behind for the
         // few seconds until the process exits.
         try { WNetCancelConnection2(Root, 0, false); } catch { /* nothing left to do about it */ }
+    }
+
+    // -- Reachability ----------------------------------------------------------
+
+    /// <summary>
+    /// Whether an incomingShare address answers: tcp/445 on its host for a UNC path, the folder
+    /// existing for a local one. Cheap and bounded, unlike a share session or mount against a dead
+    /// address, so it is what decides whether the next address is worth trying.
+    /// </summary>
+    public static bool IsReachable(string path, TimeSpan timeout)
+    {
+        var root = ShareRootOf(path);
+        if (root is null) return Directory.Exists(path);
+
+        try
+        {
+            using var client = new System.Net.Sockets.TcpClient();
+            return client.ConnectAsync(root[2..].Split('\\')[0], 445).Wait(timeout) && client.Connected;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // -- macOS -----------------------------------------------------------------
+
+    /// <summary>
+    /// Mounts the share with mount_smbfs, or reuses a mount already open for it (one made in
+    /// Finder, say - macOS refuses a second mount of the same share by the same user).
+    ///
+    /// The password is never passed: putting it in the smb:// URL would show it in the process
+    /// list. mount_smbfs takes it from the login Keychain (Finder → Go → Connect to Server, tick
+    /// "Remember this password in my keychain") or asks for it in this terminal.
+    /// </summary>
+    private static NetworkShare MountOnMac(string root, string? rawUsername, string? rawPassword)
+    {
+        var parts = root[2..].Split('\\');
+        var (host, shareName) = (parts[0], parts[1]);
+        var username = string.IsNullOrWhiteSpace(rawUsername) ? null : Qualify(rawUsername.Trim(), root);
+
+        var existing = FindSmbMount(ReadMountTable(), host, shareName);
+        if (existing is not null)
+            return new NetworkShare(root, existing.Value.User ?? username ?? "(existing mount)", existing.Value.MountPoint);
+
+        if (!string.IsNullOrEmpty(rawPassword))
+            Console.WriteLine(
+                "    The configured password is not used on macOS: mount_smbfs takes it from your Keychain, " +
+                "or asks for it below.");
+
+        var mountPoint = Path.Combine(Path.GetTempPath(), $"dytools-smb-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(mountPoint);
+
+        var url = $"//{(username is null ? string.Empty : SmbUser(username) + "@")}{host}/{Uri.EscapeDataString(shareName)}";
+        var exitCode = RunAttached("mount_smbfs", $"\"{url}\" \"{mountPoint}\"");
+
+        if (exitCode != 0)
+        {
+            try { Directory.Delete(mountPoint); } catch { /* empty temp folder */ }
+            throw new DeployException(
+                $"Could not mount {root} (mount_smbfs exit {exitCode}). Check the host is reachable on " +
+                "tcp/445 and the account is right. To stop being asked for the password, connect once in " +
+                $"Finder (Go → Connect to Server → smb://{host}/{shareName}) and tick \"Remember this password " +
+                "in my keychain\".");
+        }
+
+        return new NetworkShare(root, username ?? "(this Mac's user)", mountPoint, ownsMount: true);
+    }
+
+    /// <summary>"PEER\\user" → "PEER;user", percent-encoded: mount_smbfs's URL form for a domain or machine account.</summary>
+    public static string SmbUser(string username)
+    {
+        var parts = username.Split('\\', 2);
+        return parts.Length == 2
+            ? Uri.EscapeDataString(parts[0]) + ";" + Uri.EscapeDataString(parts[1])
+            : Uri.EscapeDataString(username);
+    }
+
+    /// <summary>
+    /// The mount point of an smbfs mount of <paramref name="share"/> on <paramref name="host"/>, read
+    /// from `mount` output such as "//deploysvc@10.0.0.5/deploy on /Volumes/deploy (smbfs, …)".
+    /// </summary>
+    public static (string MountPoint, string? User)? FindSmbMount(string mountOutput, string host, string share)
+    {
+        foreach (var line in mountOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var match = Regex.Match(line.Trim(),
+                @"^//(?:(?<user>[^@]+)@)?(?<host>[^/\s]+)/(?<share>\S+) on (?<path>.+) \(smbfs");
+            if (!match.Success) continue;
+
+            var lineShare = Uri.UnescapeDataString(match.Groups["share"].Value);
+            if (!match.Groups["host"].Value.Equals(host, StringComparison.OrdinalIgnoreCase) ||
+                !lineShare.Equals(share, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var user = match.Groups["user"].Success
+                ? Uri.UnescapeDataString(match.Groups["user"].Value).Replace(';', '\\')
+                : null;
+            return (match.Groups["path"].Value, user);
+        }
+
+        return null;
+    }
+
+    private static string ReadMountTable()
+    {
+        try
+        {
+            using var process = Process.Start(new ProcessStartInfo("mount")
+                { RedirectStandardOutput = true, UseShellExecute = false });
+            if (process is null) return string.Empty;
+            var output = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            return output;
+        }
+        catch { return string.Empty; }
+    }
+
+    /// <summary>Runs attached to this terminal, so mount_smbfs can ask for a password.</summary>
+    private static int RunAttached(string fileName, string arguments)
+    {
+        using var process = Process.Start(new ProcessStartInfo(fileName, arguments) { UseShellExecute = false })
+            ?? throw new DeployException($"Could not start {fileName}.");
+        process.WaitForExit();
+        return process.ExitCode;
     }
 
     // -- Helpers ---------------------------------------------------------------

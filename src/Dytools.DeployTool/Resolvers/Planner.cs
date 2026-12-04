@@ -186,7 +186,7 @@ public static class Planner
                 $"[Planner] This host ('{selfHostname}') matched servers[] entry " +
                 $"'{match.Server.Name}' by {match.Reason}.");
 
-        if (required && string.IsNullOrWhiteSpace(match.Server.IncomingShare))
+        if (required && match.Server.IncomingShares.Count == 0)
             throw new DeployException(
                 $"rollout.applyViaAgent is on but servers[] entry '{match.Server.Name}' (this host) has no " +
                 "incomingShare. Set it to this box's own incoming folder, the same way a peer's is set - " +
@@ -207,7 +207,8 @@ public static class Planner
                 IsSelf        = isSelf,
                 Selected      = selected,
                 ApplyViaAgent = isSelf ? viaAgent : null,
-                IncomingShare = reachable ? server.IncomingShare : null,
+                Hostname       = server.Hostname,
+                IncomingShares = reachable ? server.IncomingShares : [],
                 ShareUsername = reachable ? server.Username : null,
                 SharePassword = reachable ? server.Password : null,
 

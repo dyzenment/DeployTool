@@ -37,26 +37,43 @@ public static class PeerPrecheck
 
         foreach (var peer in peers)
         {
-            Console.WriteLine($"\n  → {peer.ServerName}  {peer.IncomingShare ?? "(no incomingShare)"}");
-            allOk &= await CheckAsync(peer);
+            if (peer.IncomingShares.Count <= 1)
+            {
+                Console.WriteLine($"\n  → {peer.ServerName}  {peer.IncomingShares.FirstOrDefault() ?? "(no incomingShare)"}");
+                allOk &= await CheckAsync(peer, peer.IncomingShares.FirstOrDefault());
+                continue;
+            }
+
+            // Every address is checked and reported, not just the first that works: a delivery
+            // needs only one, but a dead fallback should not go unnoticed until it is needed.
+            Console.WriteLine($"\n  → {peer.ServerName}  ({peer.IncomingShares.Count} addresses, tried in order)");
+            var any = false;
+            foreach (var address in peer.IncomingShares)
+            {
+                Console.WriteLine($"    {address}");
+                any |= await CheckAsync(peer, address);
+            }
+
+            if (!any) Fail("no address works", "A delivery to this server would fail.");
+            allOk &= any;
         }
 
         return allOk;
     }
 
-    private static async Task<bool> CheckAsync(PeerTarget peer)
+    private static async Task<bool> CheckAsync(PeerTarget peer, string? address)
     {
-        if (string.IsNullOrWhiteSpace(peer.IncomingShare))
+        if (string.IsNullOrWhiteSpace(address))
             return Fail("no incomingShare configured",
                 "Set it to the UNC path of that box's incoming folder. `install-agent` on the " +
                 "peer prints the entry to paste.");
 
-        var incoming = FileHelper.ExpandEnvVars(peer.IncomingShare).TrimEnd('\\', '/');
+        var incoming = FileHelper.ExpandEnvVars(address).TrimEnd('\\', '/');
 
         // A local path is a legitimate test setup and has no host, port or credential to check.
         if (!incoming.StartsWith(@"\\", StringComparison.Ordinal) &&
             !incoming.StartsWith("//", StringComparison.Ordinal))
-            return CheckPaths(incoming);
+            return CheckPaths(incoming) && CheckMarker(incoming, peer);
 
         var host = NetworkShare.ShareRootOf(incoming)?[2..].Split('\\')[0];
 
@@ -66,8 +83,7 @@ public static class PeerPrecheck
 
         return await ResolveAsync(host)
             && await ReachableAsync(host)
-            && Authenticate(incoming, peer)
-            && CheckPaths(incoming);
+            && AuthenticateAndCheckPaths(incoming, peer);
     }
 
     // -- 1. Name resolution ----------------------------------------------------
@@ -126,23 +142,28 @@ public static class PeerPrecheck
 
     // -- 3. Credentials --------------------------------------------------------
 
-    private static bool Authenticate(string incoming, PeerTarget peer)
+    private static bool AuthenticateAndCheckPaths(string incoming, PeerTarget peer)
     {
+        NetworkShare? share;
         try
         {
-            using var share = NetworkShare.Connect(incoming, peer.Username, peer.Password);
-
-            Ok(share is null
-                ? "connecting as this process's own identity (no credentials configured)"
-                : $"authenticated to {share.Root} as {share.Username}");
-
-            // Deliberately inside the using: the paths below are only reachable while the
-            // session is open, which is exactly the condition propagation will run under.
-            return true;
+            share = NetworkShare.Connect(incoming, peer.Username, peer.Password);
         }
         catch (Exception ex)
         {
             return Fail("could not authenticate", ex.Message);
+        }
+
+        using (share)
+        {
+            Ok(share is null
+                ? "connecting as this process's own identity (no credentials configured)"
+                : $"authenticated to {share.Root} as {share.Username}");
+
+            // Inside the session: the paths are only reachable while it is open, which is exactly
+            // the condition propagation runs under. On macOS they are read through the mount.
+            var local = share?.LocalPath(incoming) ?? incoming;
+            return CheckPaths(local) && CheckMarker(local, peer);
         }
     }
 
@@ -185,6 +206,33 @@ public static class PeerPrecheck
 
         Ok("incoming and staging exist and are writable");
         return true;
+    }
+
+    // -- 5. Identity -----------------------------------------------------------
+
+    /// <summary>
+    /// The box behind the address is the one configured. A missing marker is reported but passes:
+    /// boxes installed before markers existed have none.
+    /// </summary>
+    private static bool CheckMarker(string incoming, PeerTarget peer)
+    {
+        var deployRoot = Path.GetDirectoryName(incoming);
+        if (deployRoot is null) return true;
+
+        var (verdict, names) = HostMarker.Check(deployRoot, peer.Hostname, peer.ServerName);
+        switch (verdict)
+        {
+            case HostMarker.Verdict.Match:
+                Ok($"this is {names[0]}");
+                return true;
+            case HostMarker.Verdict.Mismatch:
+                return Fail($"this address reaches {string.Join(" / ", names)}, not {peer.Hostname ?? peer.ServerName}",
+                    "Another machine has this address on this network. A delivery skips it and tries the next address.");
+            default:
+                Console.WriteLine($"      ! no {HostMarker.FileName}, so the box cannot be confirmed - " +
+                    "re-run `dytools-deploy install-agent` on it to write one.");
+                return true;
+        }
     }
 
     // -- Output ----------------------------------------------------------------
@@ -231,6 +279,7 @@ public static class PeerPrecheck
 /// </summary>
 public sealed record PeerTarget(
     string ServerName,
-    string? IncomingShare,
+    string? Hostname,
+    IReadOnlyList<string> IncomingShares,
     string? Username,
     string? Password);

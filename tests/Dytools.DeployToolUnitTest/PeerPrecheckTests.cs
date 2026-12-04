@@ -37,7 +37,7 @@ public sealed class PeerPrecheckTests
     }
 
     private static PeerTarget Peer(string? share, string? user = null, string? password = null)
-        => new("peer1", share, user, password);
+        => new("peer1", "PEER1", share is null ? [] : [share], user, password);
 
     private static async Task<(bool Ok, string Output)> RunAsync(params PeerTarget[] peers)
     {
@@ -158,5 +158,32 @@ public sealed class PeerPrecheckTests
         Assert.IsFalse(ok);
         StringAssert.Contains(output, "no incomingShare configured");
         StringAssert.Contains(output, "writable");
+    }
+
+    // -- Several addresses -----------------------------------------------------
+
+    [TestMethod]
+    public async Task SeveralAddresses_PassWhenAnyOneWorks_AndReportEach()
+    {
+        var dead  = Path.Combine(_root, "nowhere", "deploy", "incoming");
+        var ready = ReadyPeer();
+
+        var (ok, output) = await RunAsync(new PeerTarget("peer1", "PEER1", [dead, ready], null, null));
+
+        Assert.IsTrue(ok, output);
+        StringAssert.Contains(output, dead, "a dead fallback is still reported");
+        StringAssert.Contains(output, "2 addresses");
+    }
+
+    [TestMethod]
+    public async Task AnAddressReachingAnotherBox_FailsThatAddress()
+    {
+        var incoming = ReadyPeer();
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(incoming)!, HostMarker.FileName), """{ "names": ["SOMEONE-ELSE"] }""");
+
+        var (ok, output) = await RunAsync(Peer(incoming));
+
+        Assert.IsFalse(ok, output);
+        StringAssert.Contains(output, "SOMEONE-ELSE");
     }
 }

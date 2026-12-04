@@ -35,8 +35,9 @@ if (root["properties"] is JsonObject rootProps)
     };
 }
 
-// dependentProjects accepts a single string OR an array of strings (StringOrArrayConverter).
-// NJsonSchema only sees the List<string> type, so widen it to a oneOf by hand.
+// dependentProjects and incomingShare accept a single string OR an array of strings
+// (StringOrArrayConverter, OneOrManyStringsConverter). NJsonSchema only sees the List<string>
+// type, so widen them to a oneOf by hand.
 FixDependentProjects(root);
 
 File.WriteAllText(outPath, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
@@ -52,12 +53,13 @@ static void FixDependentProjects(JsonObject root)
 
         foreach (var (_, defNode) in defs)
         {
-            if (defNode is JsonObject def &&
-                def["properties"] is JsonObject props &&
-                props["dependentProjects"] is JsonObject dep)
-            {
-                var description = dep["description"]?.GetValue<string>();
+            if (defNode is not JsonObject def || def["properties"] is not JsonObject props) continue;
 
+            foreach (var name in new[] { "dependentProjects", "incomingShare" })
+            {
+                if (props[name] is not JsonObject property) continue;
+
+                var description = property["description"]?.GetValue<string>();
                 var replacement = new JsonObject
                 {
                     ["oneOf"] = new JsonArray(
@@ -70,7 +72,7 @@ static void FixDependentProjects(JsonObject root)
                 };
                 if (description is not null) replacement["description"] = description;
 
-                props["dependentProjects"] = replacement;
+                props[name] = replacement;
             }
         }
     }

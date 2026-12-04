@@ -118,6 +118,58 @@ dytools-deploy --config deploy-config.json --changed "" --pub "WebApp|Proc*"
 dytools-deploy --config deploy-config.json --changed "" --pub "*" --wait 0
 ```
 
+### Shipping a build you already made
+
+For a pinch or a staged rollout: you have built a project yourself and want it on one server,
+without git, a build or tests. `ship` takes the published folder and delivers it through the same
+run folder and agent a CI rollout uses, with the steps from that project's IIS and folder targets:
+
+```bash
+# Web is built; put it on S2 and let S2's agent apply it right away:
+dytools-deploy ship Web --from src/Web/bin/Release/net10.0/win-x64/publish --srv S2
+# ...or in 10 minutes:
+dytools-deploy ship Web --from <folder> --srv S2 --wait 600
+# ...or copy only, and decide later:
+dytools-deploy ship Web --from <folder> --srv S2 --hold
+dytools-deploy release                                  # list held runs
+dytools-deploy release 20261204-101500-manual --srv S2  # apply it now (add --wait N to delay)
+dytools-deploy release 20261204-101500-manual --discard # or drop it
+```
+
+A held run sits complete in the server's `staging` folder, which the agent never reads. `release`
+re-stamps its `notBeforeUtc` and makes the same atomic move into `incoming` a normal delivery makes.
+
+`ship` runs from Windows or macOS. On macOS it mounts the share with `mount_smbfs` (or reuses a
+mount Finder already has open). The password comes from your login Keychain: connect once in
+Finder (**Go → Connect to Server**, `smb://<host>/deploy`, tick **Remember this password in my
+keychain**), otherwise you are asked for it in the terminal. The configured `password` is not used
+on macOS. If your workstation reaches a server at a different address than the other servers do
+(Tailscale, a VPN), list both in its `incomingShare` - see [Several addresses](#several-addresses).
+
+### Several addresses
+
+A server can be reachable different ways from different places - its private address from the
+other servers, its Tailscale or VPN address from your workstation. List them all, in the order to
+try them:
+
+```jsonc
+"incomingShare": [
+  "\\\\10.2.142.177\\deploy\\incoming",   // the other servers (and CI)
+  "\\\\100.101.102.103\\deploy\\incoming" // a workstation, over Tailscale
+]
+```
+
+Each address is probed on tcp/445 first (a dead one costs a few seconds, not a hung connect), and
+the first that answers is used for the whole delivery. A single string behaves exactly as before.
+
+Because a private address can belong to a different machine on whatever network you are on,
+`install-agent` writes a `host.json` naming the box into its deploy folder, and a delivery checks
+it: an address that reaches some other box is skipped. A box installed before this has no
+`host.json` and is still used (with a warning when several addresses are listed); re-run
+`install-agent` there to write one - it is safe to repeat. Write `username` fully qualified
+(`BOX\deploysvc`) when listing several addresses, since a bare name is qualified differently for a
+name than for an IP.
+
 ## Command-line reference
 
 ```bash
@@ -148,7 +200,9 @@ automatically), and any extra `dependentProjects` triggers. Directives `pub:<pat
 | `dytools-deploy init [path]` | Scaffold a `deploy-config.json` interactively. |
 | `dytools-deploy edit <path>` | Edit an existing one. |
 | `dytools-deploy hostname [--config <path>]` | Print every name this box is known by, and which `servers[]` entry it matches. |
-| `dytools-deploy test-peers [--config <path>]` | Check every peer is reachable and writable - resolve, tcp/445, authenticate, write. Exits 1 if any is not. |
+| `dytools-deploy test-peers [--config <path>]` | Check every peer is reachable and writable - resolve, tcp/445, authenticate, write, and that the box is the one configured. Every address of a server is checked; it passes when one works. Exits 1 if any server has none. |
+| `dytools-deploy ship <project> --from <folder> --srv <servers> [--wait <s> \| --hold]` | Deliver a project you already built to chosen servers. No git, build or tests. See [Shipping a build you already made](#shipping-a-build-you-already-made). |
+| `dytools-deploy release [runId] [--srv <servers>] [--wait <s>] [--discard]` | List held runs, or move one into `incoming` (or delete it). |
 | `dytools-deploy install-agent` | Stand this box up as a peer: folder layout, poll script, scheduled task. |
 | `dytools-deploy uninstall-agent` | Remove the schedule. Folders and deploy history are left alone. |
 | `dytools-deploy apply [incoming]` | Apply whatever is due in an incoming folder. Run by the agent; usually not by hand. |
@@ -261,9 +315,9 @@ for that run (matched by `hostname`), and every other listed server is a peer.
 |-------|------|---------|-------------|
 | `name` | string | `""` | Short label used in logs, manifests, and reports. |
 | `hostname` | string | `""` | Matched against the running box's name to decide which entry it is. See [Which server am I?](#which-server-am-i). |
-| `incomingShare` | string | `null` | UNC path where the primary drops run folders for this peer, e.g. `\\WEB02\deploy\incoming`. Unused on whichever box is currently the primary (it applies inline). |
+| `incomingShare` | string or string[] | `null` | UNC path where the primary drops run folders for this peer, e.g. `\\WEB02\deploy\incoming` - or several ways to reach it, tried in order. See [Several addresses](#several-addresses). Unused on whichever box is currently the primary (it applies inline). |
 | `username` | string | `null` | Account the primary authenticates to this peer's share with. Leave unset on a domain, or with mirrored local accounts. See [Reaching a peer's share](#reaching-a-peers-share). |
-| `password` | string | `null` | Password for `username`. Write it as `"%DEPLOY_SHARE_PASSWORD%"` - never a literal. |
+| `password` | string | `null` | Password for `username`. Write it as `"%DEPLOY_SHARE_PASSWORD%"` - never a literal. Not used on macOS (Keychain). |
 
 `incomingShare` must be a **subfolder of a share, not the share root**: the primary copies into a
 `staging` folder beside it (`\\WEB02\deploy\staging\<runId>`) and then *moves* the finished

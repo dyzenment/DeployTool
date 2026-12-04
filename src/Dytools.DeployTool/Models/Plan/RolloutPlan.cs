@@ -66,7 +66,7 @@ public sealed class RolloutPlan
         : [];
 
     /// <summary>Whether this box can hand anything to its own agent at all.</summary>
-    public bool SelfCanHandOff => Self.ApplyViaAgent != false && !string.IsNullOrWhiteSpace(Self.IncomingShare);
+    public bool SelfCanHandOff => Self.ApplyViaAgent != false && Self.IncomingShares.Count > 0;
 
     /// <summary>
     /// The peers this run actually ships to - Peers minus anything an srv: directive excluded.
@@ -154,11 +154,22 @@ public sealed class ServerPlan
     /// </summary>
     public bool? ApplyViaAgent { get; init; }
 
+    /// <summary>The servers[] hostname, checked against the box's host marker before delivering.</summary>
+    public string? Hostname { get; init; }
+
     /// <summary>
-    /// Where to drop this server's run folder. Null for self unless it may hand steps to its
-    /// own agent (ApplyViaAgent is not false) and its servers[] entry has one.
+    /// The addresses of this server's incoming folder, tried in order - see
+    /// ServerConfig.IncomingShares. Empty for self unless it may hand steps to its own agent
+    /// (ApplyViaAgent is not false) and its servers[] entry has one.
     /// </summary>
-    public string? IncomingShare { get; init; }
+    public IReadOnlyList<string> IncomingShares { get; init; } = [];
+
+    /// <summary>The first address, or (on init) the only one. A convenience for single-address code and tests.</summary>
+    public string? IncomingShare
+    {
+        get => IncomingShares.FirstOrDefault();
+        init => IncomingShares = string.IsNullOrWhiteSpace(value) ? [] : [value];
+    }
 
     /// <summary>
     /// Credentials for reaching <see cref="IncomingShare"/>, when the primary's own identity is

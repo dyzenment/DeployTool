@@ -75,7 +75,11 @@ public sealed class NetworkShareTests
     public void NoUsernameMeansConnectAsWhoeverWeAlreadyAre()
     {
         // The domain / mirrored-account case, and everything the tool did before credentials
-        // existed. It must stay a no-op, not an error.
+        // existed. It must stay a no-op, not an error. Not on macOS: a UNC path cannot be opened
+        // there at all, so a share is always mounted, account or not.
+        if (OperatingSystem.IsMacOS())
+            Assert.Inconclusive("macOS always mounts a UNC share; there is no no-op to assert.");
+
         Assert.IsNull(NetworkShare.Connect(@"\\WEB02\deploy\incoming", null, null));
         Assert.IsNull(NetworkShare.Connect(@"\\WEB02\deploy\incoming", "   ", "pw"));
     }
@@ -169,5 +173,63 @@ public sealed class NetworkShareTests
         // Legitimate: a share can be granted to an account that authenticates some other way.
         Assert.AreEqual(string.Empty, NetworkShare.ResolvePassword(null));
         Assert.AreEqual(string.Empty, NetworkShare.ResolvePassword(""));
+    }
+
+    // -- macOS mounts ----------------------------------------------------------
+
+    private const string MountTable = """
+        /dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+        //EC2AMAZ-BKBMCL6;deploysvc@100.64.1.5/deploy on /Volumes/deploy (smbfs, nodev, nosuid, mounted by me)
+        //guest@100.64.1.9/My%20Share on /Volumes/My Share (smbfs, nodev, nosuid, mounted by me)
+        """;
+
+    [TestMethod]
+    public void FindsAnExistingMountOfTheSameShare_AndWhoItIsMountedAs()
+    {
+        // Finder's mount is reused: macOS refuses a second mount of a share by the same user.
+        var found = NetworkShare.FindSmbMount(MountTable, "100.64.1.5", "DEPLOY");
+
+        Assert.IsNotNull(found);
+        Assert.AreEqual("/Volumes/deploy", found.Value.MountPoint);
+        Assert.AreEqual(@"EC2AMAZ-BKBMCL6\deploysvc", found.Value.User);
+    }
+
+    [TestMethod]
+    public void MatchesPercentEncodedShareNamesAndMountPointsWithSpaces()
+    {
+        var found = NetworkShare.FindSmbMount(MountTable, "100.64.1.9", "My Share");
+
+        Assert.AreEqual("/Volumes/My Share", found?.MountPoint);
+    }
+
+    [TestMethod]
+    public void AnotherHostOrShareIsNotAMatch()
+    {
+        Assert.IsNull(NetworkShare.FindSmbMount(MountTable, "100.64.1.6", "deploy"));
+        Assert.IsNull(NetworkShare.FindSmbMount(MountTable, "100.64.1.5", "other"));
+    }
+
+    [TestMethod]
+    public void MachineAccountsUseMountSmbfsSemicolonForm()
+    {
+        Assert.AreEqual("EC2AMAZ-BKBMCL6;deploysvc", NetworkShare.SmbUser(@"EC2AMAZ-BKBMCL6\deploysvc"));
+        Assert.AreEqual("deploysvc", NetworkShare.SmbUser("deploysvc"));
+    }
+
+    [TestMethod]
+    public void UncPathsMapIntoTheMountPoint()
+    {
+        Assert.AreEqual(Path.Combine("/tmp/m", "incoming"),
+            NetworkShare.MapIntoMount(@"\\WEB02\deploy", "/tmp/m", @"\\WEB02\deploy\incoming"));
+        Assert.AreEqual(Path.Combine("/tmp/m", "incoming", "run1"),
+            NetworkShare.MapIntoMount(@"\\WEB02\deploy", "/tmp/m", @"\\web02\DEPLOY\incoming\run1\"));
+        Assert.AreEqual("/tmp/m", NetworkShare.MapIntoMount(@"\\WEB02\deploy", "/tmp/m", @"\\WEB02\deploy"));
+    }
+
+    [TestMethod]
+    public void APathOutsideTheShareIsRefused()
+    {
+        Assert.ThrowsException<ArgumentException>(() =>
+            NetworkShare.MapIntoMount(@"\\WEB02\deploy", "/tmp/m", @"\\WEB02\other\incoming"));
     }
 }

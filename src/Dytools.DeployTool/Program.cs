@@ -49,6 +49,10 @@ internal class Program
             // Can this box actually reach its peers? Same checks a deploy runs, no build.
             case "test-peers":           return await RunTestPeersAsync(args);
 
+            // Hand delivery of a project you already built, and the release of a held one.
+            case "ship":                 return await Shipper.RunAsync(args);
+            case "release":              return await Releaser.RunAsync(args);
+
             case "help" or "h" or "?":   PrintUsage(); return 0;
             case "":                     PrintUsage(); return 1;
         }
@@ -296,7 +300,7 @@ internal class Program
             // peer is, because it would be delivered to exactly as a peer is.
             var peerTargets = (plan.SelfCanHandOff ? [plan.Self] : Enumerable.Empty<ServerPlan>())
                 .Concat(plan.SelectedPeers)
-                .Select(p => new PeerTarget(p.ServerName, p.IncomingShare, p.ShareUsername, p.SharePassword))
+                .Select(p => new PeerTarget(p.ServerName, p.Hostname, p.IncomingShares, p.ShareUsername, p.SharePassword))
                 .ToList();
 
             if (!await PeerPrecheck.RunAsync(peerTargets))
@@ -600,10 +604,11 @@ internal class Program
         Console.WriteLine($"  From:   {identity}{(self is null ? "  (not listed in servers[])" : $"  = {self.Name}")}");
         Console.WriteLine("═══════════════════════════════════════════════════════════════");
 
-        // Every server except this one - exactly the set a deploy from here would ship to.
+        // Every server except this one - exactly the set a deploy from here would ship to. From a
+        // machine that is not in servers[] (a workstation that ships), that is every server.
         var peers = config.Servers
             .Where(server => !ReferenceEquals(server, self))
-            .Select(server => new PeerTarget(server.Name, server.IncomingShare, server.Username, server.Password))
+            .Select(server => new PeerTarget(server.Name, server.Hostname, server.IncomingShares, server.Username, server.Password))
             .ToList();
 
         if (peers.Count == 0)
@@ -652,6 +657,17 @@ internal class Program
                                    install offers to create it and grant it the share.
               --no-prompt          Skip that offer and print the commands instead.
 
+          Ship (hand delivery of a build you already made - no git, build or tests)
+            dytools-deploy ship <project> --from <folder> --srv "S2" [options]
+              --from <folder>      The published output, e.g. src/Web/bin/Release/net10.0/win-x64/publish.
+              --srv "S2|web*"      Which servers[] entries receive it. Required.
+              --wait <seconds>     Delay before their agents apply it. Default 0.
+              --hold               Copy only: leave it in staging until released.
+              --config <path>      Default deploy-config.json.
+            dytools-deploy release [runId] [--srv "S2"] [--wait <seconds>] [--discard]
+                                   No runId: list held runs. Otherwise move it into incoming
+                                   (or delete it with --discard).
+
           Diagnostics
             dytools-deploy hostname [--config <path>]     Which servers[] entry is this box?
             dytools-deploy test-peers [--config <path>]   Can this box reach and write to its peers?
@@ -682,7 +698,7 @@ internal class Program
                 ? server.ApplyViaAgent switch
                 {
                     true  => "self, primary, applies via agent",
-                    null when server.IncomingShare is not null => "self, primary, agent on access denied",
+                    null when server.IncomingShares.Count > 0 => "self, primary, agent on access denied",
                     _     => "self, primary"
                 }
                 : "peer";
@@ -692,9 +708,9 @@ internal class Program
             // Where a peer's run folder is going, and who it will be written as. Both come
             // from config and were previously invisible until propagation failed - which
             // happens after the build, so a stale or mistyped share cost a full run to find.
-            if ((!server.IsSelf || server.IncomingShare is not null) && server.Selected)
+            if ((!server.IsSelf || server.IncomingShares.Count > 0) && server.Selected)
             {
-                Console.WriteLine($"      → {server.IncomingShare ?? "(no incomingShare configured!)"}");
+                Console.WriteLine($"      → {(server.IncomingShares.Count == 0 ? "(no incomingShare configured!)" : string.Join("  |  ", server.IncomingShares))}");
 
                 if (!string.IsNullOrWhiteSpace(server.ShareUsername))
                     Console.WriteLine($"        as {server.ShareUsername}");

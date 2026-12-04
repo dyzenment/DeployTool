@@ -675,7 +675,7 @@ internal static class ConfigEditor
                         Hostname = self is null
                             ? Prompt.Ask("Hostname", Environment.MachineName)
                             : Prompt.AskRequired("Hostname"),
-                        IncomingShare = Prompt.AskOptional("Incoming share (peers only)"),
+                        IncomingShares = SplitShares(Prompt.AskOptional("Incoming share (peers only; several addresses separated by |)")),
                     });
                     break;
                 case ListCmd.Remove: if (Valid(idx, cfg.Servers.Count)) cfg.Servers.RemoveAt(idx); break;
@@ -694,7 +694,7 @@ internal static class ConfigEditor
             Console.WriteLine($"Deploy Config > Server: {s.Name}");
             Console.WriteLine($"  N - Name             : {s.Name}");
             Console.WriteLine($"  H - Hostname         : {s.Hostname}");
-            Console.WriteLine($"  I - Incoming share   : {Show(s.IncomingShare)}");
+            Console.WriteLine($"  I - Incoming share   : {Show(s.IncomingShares.Count == 0 ? null : string.Join(" | ", s.IncomingShares))}");
             Console.WriteLine($"  U - Share username   : {Show(s.Username)}");
             Console.WriteLine($"  P - Share password   : {Mask(s.Password)}");
             Console.WriteLine("  B - Back");
@@ -703,7 +703,11 @@ internal static class ConfigEditor
             {
                 case "n": s.Name = Prompt.Ask("Name", s.Name); break;
                 case "h": s.Hostname = Prompt.Ask("Hostname", s.Hostname); break;
-                case "i": s.IncomingShare = Prompt.EditOptional("Incoming share", s.IncomingShare); break;
+                case "i":
+                    s.IncomingShares = SplitShares(Prompt.EditOptional(
+                        "Incoming share (several addresses separated by |)",
+                        s.IncomingShares.Count == 0 ? null : string.Join(" | ", s.IncomingShares)));
+                    break;
                 case "u":
                     Console.WriteLine("  Local account ON THE PEER, e.g. WEB02\\deploysvc. Blank = connect as");
                     Console.WriteLine("  whoever the deploy already runs as (domain, or mirrored local accounts).");
@@ -833,6 +837,10 @@ internal static class ConfigEditor
     }
 
     private static string Show(string? s) => string.IsNullOrEmpty(s) ? "(none)" : s;
+
+    /// <summary>"\\\\a\\deploy\\incoming | \\\\b\\deploy\\incoming" → both addresses, in order.</summary>
+    private static List<string> SplitShares(string? value) =>
+        (value ?? string.Empty).Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
 
     private static string Names(IEnumerable<string> items)
     {

@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace Dytools.DeployTool.Models.Config;
@@ -159,11 +159,26 @@ public sealed class ServerConfig
     public string Hostname { get; set; } = string.Empty;
 
     /// <summary>
-    /// Where the primary drops run folders for this peer, e.g. "\\WEBSERVER02\deploy\incoming".
-    /// Unused for whichever server is currently the primary (it applies inline from staging).
+    /// Where run folders are dropped for this box, e.g. "\\WEBSERVER02\deploy\incoming". A string, or
+    /// an array of the different ways to reach the same folder - the private address other servers
+    /// use, then a Tailscale or VPN address a workstation uses. Tried in order; the first one that
+    /// answers on tcp/445 and is confirmed to be this box (by its host.json) is used for the whole
+    /// delivery. Unused for whichever server is currently the primary (it applies inline from staging).
     /// </summary>
     [JsonPropertyName("incomingShare")]
-    public string? IncomingShare { get; set; }
+    [JsonConverter(typeof(OneOrManyStringsConverter))]
+    public List<string> IncomingShares { get; set; } = [];
+
+    /// <summary>
+    /// The first configured address - or, when set, the only one. A convenience for code and
+    /// tests that deal in a single address; not serialized.
+    /// </summary>
+    [JsonIgnore]
+    public string? IncomingShare
+    {
+        get => IncomingShares.FirstOrDefault();
+        set => IncomingShares = string.IsNullOrWhiteSpace(value) ? [] : [value];
+    }
 
     /// <summary>
     /// Account the primary authenticates to this peer's share with. Leave null to connect as
@@ -806,4 +821,33 @@ public sealed class StringOrArrayConverter : JsonConverter<List<string>>
     public override void Write(
         Utf8JsonWriter writer, List<string> value, JsonSerializerOptions options)
         => JsonSerializer.Serialize(writer, value, options);
+}
+
+/// <summary>
+/// A string or an array of strings, read into a list and written back the way it reads best:
+/// one entry as a plain string, several as an array. For settings where one value is the common
+/// case and a list the exception, so existing configs keep their shape when the wizard saves them.
+/// </summary>
+public sealed class OneOrManyStringsConverter : JsonConverter<List<string>>
+{
+    public override List<string> Read(
+        ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var values = reader.TokenType switch
+        {
+            JsonTokenType.String     => [reader.GetString()!],
+            JsonTokenType.StartArray => JsonSerializer.Deserialize<List<string>>(ref reader, options) ?? [],
+            JsonTokenType.Null       => [],
+            _                        => throw new JsonException(
+                $"Expected a string or an array of strings, got {reader.TokenType}.")
+        };
+        return values.Where(v => !string.IsNullOrWhiteSpace(v)).ToList();
+    }
+
+    public override void Write(
+        Utf8JsonWriter writer, List<string> value, JsonSerializerOptions options)
+    {
+        if (value.Count == 1) writer.WriteStringValue(value[0]);
+        else JsonSerializer.Serialize(writer, value, options);
+    }
 }

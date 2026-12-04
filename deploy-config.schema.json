@@ -160,11 +160,18 @@
           "description": "Matched case-insensitively against Environment.MachineName to decide which entry\nthe running box is. Zero per-machine configuration."
         },
         "incomingShare": {
-          "type": [
-            "null",
-            "string"
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
           ],
-          "description": "Where the primary drops run folders for this peer, e.g. \u0022\\\\WEBSERVER02\\deploy\\incoming\u0022.\nUnused for whichever server is currently the primary (it applies inline from staging)."
+          "description": "Where run folders are dropped for this box, e.g. \u0022\\\\WEBSERVER02\\deploy\\incoming\u0022. A string, or\nan array of the different ways to reach the same folder - the private address other servers\nuse, then a Tailscale or VPN address a workstation uses. Tried in order; the first one that\nanswers on tcp/445 and is confirmed to be this box (by its host.json) is used for the whole\ndelivery. Unused for whichever server is currently the primary (it applies inline from staging)."
         },
         "username": {
           "type": [

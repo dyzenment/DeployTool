@@ -53,7 +53,8 @@ public static class Propagator
         RolloutPlan plan,
         string stagingRoot,
         int keepRuns,
-        DateTimeOffset primarySucceededAt)
+        DateTimeOffset primarySucceededAt,
+        bool hold = false)
     {
         var results      = new List<PropagationResult>();
         var notBeforeUtc = primarySucceededAt.ToUniversalTime().AddSeconds(plan.WaitSeconds);
@@ -65,7 +66,7 @@ public static class Propagator
             var result = new PropagationResult
             {
                 ServerName    = peer.ServerName,
-                IncomingShare = peer.IncomingShare ?? string.Empty,
+                IncomingShare = string.Join(" | ", peer.IncomingShares),
                 StepCount     = peer.Steps.Count,
                 NotBeforeUtc  = notBeforeUtc
             };
@@ -82,14 +83,18 @@ public static class Propagator
                 continue;
             }
 
-            Console.WriteLine($"\n  → {peer.ServerName}: {peer.Steps.Count} step(s), " +
-                $"applies no earlier than {notBeforeUtc.ToLocalTime():HH:mm:ss}");
+            Console.WriteLine(hold
+                ? $"\n  → {peer.ServerName}: {peer.Steps.Count} step(s), held until released"
+                : $"\n  → {peer.ServerName}: {peer.Steps.Count} step(s), " +
+                  $"applies no earlier than {notBeforeUtc.ToLocalTime():HH:mm:ss}");
 
             try
             {
-                Ship(plan, peer, stagingRoot, keepRuns, notBeforeUtc, result);
+                Ship(plan, peer, stagingRoot, keepRuns, notBeforeUtc, result, hold);
                 result.Success = true;
-                Console.WriteLine($"    ✓ Delivered to {result.RunFolder}");
+                Console.WriteLine(hold
+                    ? $"    ✓ Held in {result.RunFolder}"
+                    : $"    ✓ Delivered to {result.RunFolder}");
             }
             catch (Exception ex)
             {
@@ -118,38 +123,22 @@ public static class Propagator
         string stagingRoot,
         int keepRuns,
         DateTimeOffset notBeforeUtc,
-        PropagationResult result)
+        PropagationResult result,
+        bool hold = false)
     {
-        if (string.IsNullOrWhiteSpace(peer.IncomingShare))
-            throw new DeployException(
-                $"Server '{peer.ServerName}' is a peer but has no incomingShare configured. " +
-                "Set it to the UNC path of that box's incoming folder, e.g. \"\\\\\\\\WEB02\\\\deploy\\\\incoming\".");
+        using var folders = OpenDeployFolders(
+            peer.ServerName, peer.Hostname, peer.IncomingShares, peer.ShareUsername, peer.SharePassword);
 
-        // Expanded here, on the primary, because this path names a location the primary must
-        // reach - unlike a step's destination path, which belongs to the box that applies it.
-        var incoming = FileHelper.ExpandEnvVars(peer.IncomingShare).TrimEnd('\\', '/');
-        var deployRoot = Path.GetDirectoryName(incoming);
+        result.IncomingShare = folders.Address;
 
-        // Staging has to sit beside incoming on the same share, or the move stops being a
-        // rename and becomes a copy - losing the atomicity the whole handoff rests on.
-        if (string.IsNullOrWhiteSpace(deployRoot))
-            throw new DeployException(
-                $"Server '{peer.ServerName}': incomingShare '{incoming}' has no parent directory, so " +
-                "there is nowhere to stage beside it. Point it at a subfolder of the share " +
-                "(\"\\\\\\\\WEB02\\\\deploy\\\\incoming\"), not the share root.");
-
-        // Authenticate before touching anything. In a workgroup the primary has no identity the
-        // peer recognises, so without this every path below fails with access denied. A null
-        // means no credentials were configured, which is the domain / mirrored-account case.
-        using var share = NetworkShare.Connect(incoming, peer.ShareUsername, peer.SharePassword);
-
-        if (share is not null)
+        if (folders.Share is not null)
         {
-            result.ConnectedAs = share.Username;
-            Console.WriteLine($"    Connected to {share.Root} as {share.Username}");
+            result.ConnectedAs = folders.Share.Username;
+            Console.WriteLine($"    Connected to {folders.Share.Root} as {folders.Share.Username}");
         }
 
-        var peerStaging = Path.Combine(deployRoot, StagingFolderName, plan.RunId);
+        var incoming    = folders.Incoming;
+        var peerStaging = Path.Combine(folders.Staging, plan.RunId);
         var peerRun     = Path.Combine(incoming, plan.RunId);
 
         if (Directory.Exists(peerRun))
@@ -168,6 +157,14 @@ public static class Propagator
             result.ToolShipped = ShipTool(peerStaging);
             WriteManifest(plan, peer, peerStaging, notBeforeUtc);
 
+            // Held: the agent never reads staging, so the complete run waits there for
+            // `release`, which re-stamps notBeforeUtc and makes this same move.
+            if (hold)
+            {
+                result.RunFolder = peerStaging;
+                return;
+            }
+
             // The atomic handoff. Until this line the peer sees nothing it would act on.
             Directory.Move(peerStaging, peerRun);
             result.RunFolder = peerRun;
@@ -181,6 +178,101 @@ public static class Propagator
         }
 
         Prune(incoming, keepRuns);
+    }
+
+    // -- Share -----------------------------------------------------------------
+
+    /// <summary>How long an address gets to answer on tcp/445 before the next one is tried.</summary>
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(4);
+
+    /// <summary>
+    /// Opens one server's deploy share through the first of its incomingShare addresses that
+    /// works, and resolves its incoming and staging folders to paths this process can use - the
+    /// UNC paths themselves on Windows, paths into the mount on macOS. Dispose to close the
+    /// session or unmount. Shared with `ship` and `release`, which reach the same two folders.
+    ///
+    /// With several addresses, each is first probed on tcp/445 (a share session or mount against
+    /// a dead address can hang for tens of seconds), and the box behind it is checked against its
+    /// host marker - a private address can belong to another machine on the sender's network.
+    /// One address carries the whole delivery: staging and incoming must be reached the same way
+    /// for the final move to stay a rename. A single address behaves exactly as it always has.
+    /// </summary>
+    internal static DeployFolders OpenDeployFolders(
+        string serverName, string? hostname, IReadOnlyList<string> incomingShares, string? username, string? password)
+    {
+        if (incomingShares.Count == 0)
+            throw new DeployException(
+                $"Server '{serverName}' has no incomingShare configured. " +
+                "Set it to the UNC path of that box's incoming folder, e.g. \"\\\\\\\\WEB02\\\\deploy\\\\incoming\".");
+
+        var several  = incomingShares.Count > 1;
+        var failures = new List<string>();
+
+        foreach (var address in incomingShares)
+        {
+            // Expanded here, on the sender, because this path names a location the sender must
+            // reach - unlike a step's destination path, which belongs to the box that applies it.
+            var configured = FileHelper.ExpandEnvVars(address).TrimEnd('\\', '/');
+
+            if (several && !NetworkShare.IsReachable(configured, ProbeTimeout))
+            {
+                failures.Add($"{address}: no answer");
+                Console.WriteLine($"    · {address}: no answer - trying the next address");
+                continue;
+            }
+
+            NetworkShare? share = null;
+            try
+            {
+                // Authenticate before touching anything. In a workgroup the primary has no identity
+                // the peer recognises, so without this every path below fails with access denied. A
+                // null means no credentials were configured, the domain / mirrored-account case.
+                share = NetworkShare.Connect(configured, username, password);
+
+                var incoming   = share?.LocalPath(configured) ?? configured;
+                var deployRoot = Path.GetDirectoryName(incoming);
+
+                // Staging has to sit beside incoming on the same share, or the move stops being a
+                // rename and becomes a copy - losing the atomicity the whole handoff rests on.
+                if (string.IsNullOrWhiteSpace(deployRoot) || (share is not null && !share.Contains(deployRoot)))
+                    throw new DeployException(
+                        $"incomingShare '{configured}' has no parent directory, so there is nowhere to stage " +
+                        "beside it. Point it at a subfolder of the share (\"\\\\\\\\WEB02\\\\deploy\\\\incoming\"), " +
+                        "not the share root.");
+
+                var (verdict, names) = HostMarker.Check(deployRoot, hostname, serverName);
+
+                if (verdict == HostMarker.Verdict.Mismatch)
+                    throw new DeployException(
+                        $"this address reaches {string.Join(" / ", names)}, not {hostname ?? serverName}.");
+
+                if (verdict == HostMarker.Verdict.Missing && several)
+                    Console.WriteLine(
+                        $"    ! {address}: no {HostMarker.FileName} there, so this cannot be confirmed to be " +
+                        $"{hostname ?? serverName}. Re-run `dytools-deploy install-agent` on that box to write one.");
+
+                if (several) Console.WriteLine($"    Using {address}");
+
+                return new DeployFolders(share, address, incoming, Path.Combine(deployRoot, StagingFolderName));
+            }
+            catch (Exception ex)
+            {
+                share?.Dispose();
+                if (!several) throw new DeployException($"Server '{serverName}': {ex.Message}");
+
+                failures.Add($"{address}: {ex.Message}");
+                Console.WriteLine($"    · {address}: {ex.Message} - trying the next address");
+            }
+        }
+
+        throw new DeployException(
+            $"Server '{serverName}': none of its incomingShare addresses could be used.\n      " +
+            string.Join("\n      ", failures));
+    }
+
+    internal sealed record DeployFolders(NetworkShare? Share, string Address, string Incoming, string Staging) : IDisposable
+    {
+        public void Dispose() => Share?.Dispose();
     }
 
     // -- Payload ---------------------------------------------------------------
@@ -382,7 +474,7 @@ public static class Propagator
     /// Best-effort - a share that will not let us tidy up is not a reason to fail a delivery
     /// that already landed.
     /// </summary>
-    private static void Prune(string incoming, int keepRuns)
+    internal static void Prune(string incoming, int keepRuns)
     {
         if (keepRuns <= 0) return;
 
