@@ -112,7 +112,7 @@ public static class Releaser
     }
 
     /// <summary>
-    /// `release --run <folder>`: on the server itself, release or discard one held run by its
+    /// <c>release --run &lt;folder&gt;</c>: on the server itself, release or discard one held run by its
     /// folder. Needs no config and no share - incoming is the staging folder's sibling. This is
     /// what the release.cmd in a held run's folder calls.
     /// </summary>
